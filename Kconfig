@@ -23,4 +23,5 @@ config AUDIO_BIT_WIDTH
 
 endmenu
 
+
 source "Kconfig.zephyr"

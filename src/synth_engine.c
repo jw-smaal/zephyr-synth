@@ -88,7 +88,7 @@ static const struct patch g_patches[] = {
 			.attack = MS_TO_SAMPLES(20),
 			.decay = MS_TO_SAMPLES(50),
 			.sustain = 0xffffffff,
-			.release = MS_TO_SAMPLES(800),
+			.release = MS_TO_SAMPLES(100),
 			.end = 0,
 		}
 	},
@@ -103,7 +103,7 @@ static const struct patch g_patches[] = {
 			.attack = MS_TO_SAMPLES(20),
 			.decay = MS_TO_SAMPLES(50),
 			.sustain = 0xffffffff,
-			.release = MS_TO_SAMPLES(800),
+			.release = MS_TO_SAMPLES(100),
 			.end = 0,
 		}
 	},
@@ -118,7 +118,7 @@ static const struct patch g_patches[] = {
 			.attack = MS_TO_SAMPLES(20),
 			.decay = MS_TO_SAMPLES(50),
 			.sustain = 0xffffffff,
-			.release = MS_TO_SAMPLES(800),
+			.release = MS_TO_SAMPLES(50),
 			.end = 0,
 		}
 	},
@@ -133,7 +133,7 @@ static const struct patch g_patches[] = {
 			.attack = MS_TO_SAMPLES(20),
 			.decay = MS_TO_SAMPLES(50),
 			.sustain = 0xffffffff,
-			.release = MS_TO_SAMPLES(800),
+			.release = MS_TO_SAMPLES(1),
 			.end = 0,
 		}
 	},
@@ -148,7 +148,7 @@ static const struct patch g_patches[] = {
 			.attack = MS_TO_SAMPLES(10),
 			.decay = MS_TO_SAMPLES(80),
 			.sustain = 0xffffffff,
-			.release = MS_TO_SAMPLES(600),
+			.release = MS_TO_SAMPLES(5),
 			.end = 0,
 		}
 	},
