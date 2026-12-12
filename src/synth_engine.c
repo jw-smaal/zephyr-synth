@@ -81,6 +81,10 @@ struct synth_state {
 	atomic_t adsr_decay_ms;         /**< Active decay time in ms (atomic) */
 	atomic_t adsr_sustain_pct;      /**< Active sustain level in percent (atomic) */
 	atomic_t adsr_release_ms;       /**< Active release time in ms (atomic) */
+	uint8_t active_unison_count;    /**< Live unison count (audio thread) */
+	int16_t active_detune_cents;    /**< Live detune spread in cents (audio thread) */
+	atomic_t unison_count;          /**< Active unison count (atomic) */
+	atomic_t detune_cents;          /**< Active detune spread in cents (atomic) */
 };
 
 #define MS_TO_SAMPLES(ms)  (((uint64_t)(ms) * CONFIG_AUDIO_SAMPLE_RATE) / 1000U)
@@ -267,6 +271,39 @@ static void load_patch_adsr(int patch_idx)
 	}
 }
 
+static void apply_unison_cfg(const struct synth_unison_cfg *cfg)
+{
+	uint8_t unison_count = cfg->unison_count;
+	int16_t detune_cents = cfg->detune_cents;
+
+	if (unison_count < SYNTH_UNISON_MIN) {
+		unison_count = SYNTH_UNISON_MIN;
+	} else if (unison_count > SYNTH_UNISON_MAX) {
+		unison_count = SYNTH_UNISON_MAX;
+	}
+
+	if (detune_cents < SYNTH_DETUNE_MIN_CENTS) {
+		detune_cents = SYNTH_DETUNE_MIN_CENTS;
+	} else if (detune_cents > SYNTH_DETUNE_MAX_CENTS) {
+		detune_cents = SYNTH_DETUNE_MAX_CENTS;
+	}
+
+	m_synth_state.active_unison_count = unison_count;
+	m_synth_state.active_detune_cents = detune_cents;
+
+	atomic_set(&m_synth_state.unison_count, (atomic_val_t)unison_count);
+	atomic_set(&m_synth_state.detune_cents, (atomic_val_t)detune_cents);
+}
+
+static void load_patch_unison(int patch_idx)
+{
+	struct synth_unison_cfg cfg;
+
+	if (synth_get_patch_default_unison(patch_idx, &cfg) == 0) {
+		apply_unison_cfg(&cfg);
+	}
+}
+
 void synth_engine_init(void)
 {
 	for (int i = 0; i < MAX_VOICES; i++) {
@@ -290,6 +327,7 @@ void synth_engine_init(void)
 	atomic_set(&m_synth_state.last_velocity, 0);
 	atomic_set(&m_synth_state.last_channel, 0);
 	load_patch_adsr(0);
+	load_patch_unison(0);
 	LOG_INF("Synth Engine Initialized");
 }
 
@@ -322,7 +360,9 @@ static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx, ui
 	atomic_set(&m_synth_state.last_channel, (atomic_val_t)channel);
 
 	const struct patch *p = &g_patches[patch_idx];
-	uint8_t total_voices_needed = p->layer_count * p->unison_count;
+	uint8_t unison_count = m_synth_state.active_unison_count;
+	int16_t detune_cents = m_synth_state.active_detune_cents;
+	uint8_t total_voices_needed = p->layer_count * unison_count;
 
 	if (total_voices_needed == 0) {
 		return;
@@ -339,7 +379,7 @@ static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx, ui
 
 		uint32_t base_phase_inc = phase_inc_lut[shifted_note];
 
-		for (uint8_t u = 0; u < p->unison_count; u++) {
+		for (uint8_t u = 0; u < unison_count; u++) {
 			int voice_to_use = -1;
 			int stolen_voice = -1;
 			bool needs_reset = false;
@@ -401,16 +441,17 @@ static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx, ui
 			if (voice_to_use != -1) {
 				int32_t cents = 0;
 
-				if (p->unison_count > 1) {
-					cents = -p->detune_cents / 2 + (p->detune_cents * u) / (p->unison_count - 1);
+				if (unison_count > 1) {
+					cents = -detune_cents / 2 +
+						(detune_cents * u) / (unison_count - 1);
 				}
 
 				uint32_t phase_inc_detuned = (uint32_t)(((uint64_t)base_phase_inc * (1731 + cents)) / 1731);
 
 				q15_t pan_l, pan_r;
 
-				if (p->unison_count > 1) {
-					pan_r = (q15_t)((u * 32767) / (p->unison_count - 1));
+				if (unison_count > 1) {
+					pan_r = (q15_t)((u * 32767) / (unison_count - 1));
 					pan_l = 32767 - pan_r;
 				} else {
 					pan_l = 32767;
@@ -458,6 +499,7 @@ static void handle_set_patch(uint8_t patch_idx)
 
 	atomic_set(&m_synth_state.active_patch_idx, (atomic_val_t)patch_idx);
 	load_patch_adsr((int)patch_idx);
+	load_patch_unison((int)patch_idx);
 
 	const struct patch *p = &g_patches[patch_idx];
 
@@ -499,6 +541,8 @@ static void process_events(void)
 			handle_all_notes_off();
 		} else if (evt.type == SYNTH_EVT_SET_ADSR) {
 			apply_adsr_cfg(&evt.adsr);
+		} else if (evt.type == SYNTH_EVT_SET_UNISON) {
+			apply_unison_cfg(&evt.unison);
 		}
 	}
 }
@@ -561,6 +605,30 @@ int synth_get_patch_default_adsr(int idx, struct synth_adsr_cfg *cfg)
 	cfg->decay_ms = SAMPLES_TO_MS(p->env.decay);
 	cfg->sustain_pct = DEFAULT_SUSTAIN_PCT;
 	cfg->release_ms = SAMPLES_TO_MS(p->env.release);
+
+	return 0;
+}
+
+void synth_get_unison(struct synth_unison_cfg *cfg)
+{
+	if (cfg == NULL) {
+		return;
+	}
+
+	cfg->unison_count = (uint8_t)atomic_get(&m_synth_state.unison_count);
+	cfg->detune_cents = (int16_t)atomic_get(&m_synth_state.detune_cents);
+}
+
+int synth_get_patch_default_unison(int idx, struct synth_unison_cfg *cfg)
+{
+	if (cfg == NULL || idx < 0 || idx >= (int)ARRAY_SIZE(g_patches)) {
+		return -EINVAL;
+	}
+
+	const struct patch *p = &g_patches[idx];
+
+	cfg->unison_count = p->unison_count;
+	cfg->detune_cents = p->detune_cents;
 
 	return 0;
 }

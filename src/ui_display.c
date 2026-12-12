@@ -7,13 +7,15 @@
  * @file ui_display.c
  * @brief LVGL touchscreen user interface for the MIDI synthesizer.
  *
- * Renders a two-screen 480x320 control and telemetry interface on the NXP
+ * Renders a three-screen 480x320 control and telemetry interface on the NXP
  * LCD-PAR-S035 display with GT911 capacitive touch input:
  * - Screen 1 (Main): MIDI RX channel selector, waveform/patch grid, and live
  *   voice/note statistics.
  * - Screen 2 (ADSR): Interactive 5-point ADSR envelope curve with draggable
  *   Attack, Decay/Sustain, and Release handles, per-patch default reset, and
  *   compact voice telemetry.
+ * - Screen 3 (Voice): Live unison voice count (1..4) and detune spread
+ *   (0..50 cents) controls with polyphony readout and per-patch default reset.
  *
  * Runs in a low-priority thread so UI rendering cannot preempt the real-time
  * I2S audio or MIDI UART threads.
@@ -70,6 +72,7 @@ LOG_MODULE_DECLARE(midi_synth, CONFIG_LOG_DEFAULT_LEVEL);
 #define UI_COLOR_CURVE       0x00D4FFU
 #define UI_COLOR_HANDLE_IDLE 0x00B4D8U
 #define UI_COLOR_HANDLE_DRAG 0xF59E0BU
+#define UI_COLOR_KNOB        0xF1F5F9U
 #define UI_COLOR_TEXT_MAIN   0xF1F5F9U
 #define UI_COLOR_TEXT_MUTED  0x94A3B8U
 #define UI_COLOR_TEXT_DARK   0x0B111AU
@@ -102,8 +105,14 @@ LOG_MODULE_DECLARE(midi_synth, CONFIG_LOG_DEFAULT_LEVEL);
 #define UI_ADSR_HANDLE_HALF  (UI_ADSR_HANDLE_SIZE / 2)
 #define UI_ADSR_NUM_POINTS   5U
 #define UI_ADSR_GRID_LINES   3U
-#define UI_ADSR_FOOT_Y       274
-#define UI_ADSR_FOOT_H       38
+#define UI_FOOT_Y            274
+#define UI_FOOT_H            38
+
+/** @brief Voice (Unison & Detune) screen layout dimensions. */
+#define UI_UNISON_CARD_Y     44
+#define UI_UNISON_CARD_H     106
+#define UI_DETUNE_CARD_Y     156
+#define UI_DETUNE_CARD_H     112
 
 /** @brief Active ADSR drag handle selector. */
 enum ui_adsr_handle {
@@ -122,6 +131,7 @@ struct ui_ctx {
 	/* Screens */
 	lv_obj_t *scr_main;
 	lv_obj_t *scr_adsr;
+	lv_obj_t *scr_voice;
 
 	/* Screen 1 (Main) widgets */
 	lv_obj_t *header_info_lbl;
@@ -150,6 +160,16 @@ struct ui_ctx {
 	lv_obj_t *adsr_note_lbl;
 	enum ui_adsr_handle active_handle;
 
+	/* Screen 3 (Voice / Unison & Detune) widgets */
+	lv_obj_t *voice_title_lbl;
+	lv_obj_t *unison_btns[PATCH_MAX_UNISON];
+	lv_obj_t *unison_lbls[PATCH_MAX_UNISON];
+	lv_obj_t *poly_info_lbl;
+	lv_obj_t *detune_val_lbl;
+	lv_obj_t *detune_slider;
+	lv_obj_t *voice_voices_lbl;
+	lv_obj_t *voice_note_lbl;
+
 	/* Cached values to avoid redundant LVGL redraws */
 	uint8_t cached_midi_ch;
 	int cached_patch_idx;
@@ -160,6 +180,7 @@ struct ui_ctx {
 	uint8_t cached_last_velocity;
 	uint8_t cached_last_channel;
 	struct synth_adsr_cfg cached_adsr;
+	struct synth_unison_cfg cached_unison;
 	bool cache_valid;
 };
 
@@ -187,6 +208,26 @@ static void style_button(lv_obj_t *btn, lv_obj_t *lbl, bool active)
 		lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_BTN_IDLE), 0);
 		lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
 	}
+}
+
+static lv_obj_t *create_nav_button(lv_obj_t *parent, int32_t x, int32_t w,
+				   const char *text, bool accent,
+				   lv_event_cb_t cb, struct ui_ctx *ctx)
+{
+	lv_obj_t *btn = lv_button_create(parent);
+	lv_obj_t *lbl = lv_label_create(btn);
+
+	lv_obj_set_size(btn, w, 30);
+	lv_obj_set_pos(btn, x, 6);
+	lv_obj_set_style_radius(btn, 6, 0);
+	lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, ctx);
+
+	lv_label_set_text(lbl, text);
+	lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+	lv_obj_center(lbl);
+	style_button(btn, lbl, accent);
+
+	return btn;
 }
 
 static lv_obj_t *create_adsr_handle(lv_obj_t *parent, const char *tag)
@@ -293,6 +334,64 @@ static void update_adsr_curve_ui(struct ui_ctx *ctx, const struct synth_adsr_cfg
 	ctx->cached_adsr = *cfg;
 }
 
+static void update_patch_summary_lbl(struct ui_ctx *ctx, int active_idx,
+				     uint8_t unison_count)
+{
+	char buf[UI_TEXT_BUF_LEN];
+	const struct patch *p = synth_get_patch(active_idx);
+
+	if (p != NULL) {
+		snprintf(buf, sizeof(buf), "%s (%uL x %uU)",
+			 p->name, p->layer_count, unison_count);
+		lv_label_set_text(ctx->patch_info_lbl, buf);
+	}
+}
+
+static void update_unison_ui(struct ui_ctx *ctx, const struct synth_unison_cfg *cfg,
+			     int active_idx)
+{
+	char buf[UI_TEXT_BUF_LEN];
+	const struct patch *p = synth_get_patch(active_idx);
+	uint8_t layers = 1U;
+	uint32_t voices_per_note;
+	uint32_t polyphony;
+
+	if (p != NULL && p->layer_count > 0U) {
+		layers = p->layer_count;
+	}
+
+	for (uint8_t i = 0U; i < PATCH_MAX_UNISON; i++) {
+		style_button(ctx->unison_btns[i], ctx->unison_lbls[i],
+			     (i + 1U) == cfg->unison_count);
+	}
+
+	voices_per_note = (uint32_t)layers * (uint32_t)cfg->unison_count;
+	if (voices_per_note > 0U) {
+		polyphony = CONFIG_VOICECARD_VOICES / voices_per_note;
+	} else {
+		polyphony = CONFIG_VOICECARD_VOICES;
+	}
+
+	snprintf(buf, sizeof(buf), "Polyphony: %u notes (%uL x %uU)",
+		 polyphony, layers, cfg->unison_count);
+	lv_label_set_text(ctx->poly_info_lbl, buf);
+
+	lv_slider_set_value(ctx->detune_slider, (int32_t)cfg->detune_cents, LV_ANIM_OFF);
+	if (cfg->unison_count <= 1U) {
+		snprintf(buf, sizeof(buf), "%d cents (1x unison)", cfg->detune_cents);
+		lv_obj_set_style_text_color(ctx->detune_val_lbl,
+					    lv_color_hex(UI_COLOR_TEXT_MUTED), 0);
+	} else {
+		snprintf(buf, sizeof(buf), "%d cents", cfg->detune_cents);
+		lv_obj_set_style_text_color(ctx->detune_val_lbl,
+					    lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	}
+	lv_label_set_text(ctx->detune_val_lbl, buf);
+
+	update_patch_summary_lbl(ctx, active_idx, cfg->unison_count);
+	ctx->cached_unison = *cfg;
+}
+
 static void update_patch_ui(struct ui_ctx *ctx, int active_idx)
 {
 	char buf[UI_TEXT_BUF_LEN];
@@ -304,15 +403,23 @@ static void update_patch_ui(struct ui_ctx *ctx, int active_idx)
 
 	p = synth_get_patch(active_idx);
 	if (p != NULL) {
-		snprintf(buf, sizeof(buf), "%s (%uL x %uU)",
-			 p->name, p->layer_count, p->unison_count);
-		lv_label_set_text(ctx->patch_info_lbl, buf);
-
 		snprintf(buf, sizeof(buf), "ADSR - %s", p->name);
 		lv_label_set_text(ctx->adsr_title_lbl, buf);
+
+		snprintf(buf, sizeof(buf), "VOICE - %s", p->name);
+		lv_label_set_text(ctx->voice_title_lbl, buf);
 	}
 
+	update_patch_summary_lbl(ctx, active_idx, ctx->cached_unison.unison_count);
 	ctx->cached_patch_idx = active_idx;
+}
+
+static void nav_to_main_cb(lv_event_t *e)
+{
+	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+
+	ctx->active_handle = UI_ADSR_HANDLE_NONE;
+	lv_screen_load(ctx->scr_main);
 }
 
 static void nav_to_adsr_cb(lv_event_t *e)
@@ -327,12 +434,15 @@ static void nav_to_adsr_cb(lv_event_t *e)
 	lv_screen_load(ctx->scr_adsr);
 }
 
-static void nav_to_main_cb(lv_event_t *e)
+static void nav_to_voice_cb(lv_event_t *e)
 {
 	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+	struct synth_unison_cfg cfg;
 
 	ctx->active_handle = UI_ADSR_HANDLE_NONE;
-	lv_screen_load(ctx->scr_main);
+	synth_get_unison(&cfg);
+	update_unison_ui(ctx, &cfg, synth_get_active_patch_idx());
+	lv_screen_load(ctx->scr_voice);
 }
 
 static int32_t dist_sq(int32_t x1, int32_t y1, int32_t x2, int32_t y2)
@@ -446,6 +556,77 @@ static void adsr_reset_cb(lv_event_t *e)
 	}
 }
 
+static void submit_unison(struct ui_ctx *ctx, const struct synth_unison_cfg *cfg)
+{
+	struct synth_event evt;
+
+	evt.type = SYNTH_EVT_SET_UNISON;
+	evt.patch_idx = 0U;
+	evt.channel = 0U;
+	evt.note = 0U;
+	evt.velocity = 0U;
+	evt.unison = *cfg;
+	synth_submit_event(&evt);
+	update_unison_ui(ctx, cfg, synth_get_active_patch_idx());
+}
+
+static void unison_btn_cb(lv_event_t *e)
+{
+	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+	lv_obj_t *target = lv_event_get_target(e);
+	struct synth_unison_cfg cfg = ctx->cached_unison;
+
+	for (uint8_t i = 0U; i < PATCH_MAX_UNISON; i++) {
+		if (ctx->unison_btns[i] == target) {
+			cfg.unison_count = (uint8_t)(i + 1U);
+			submit_unison(ctx, &cfg);
+			break;
+		}
+	}
+}
+
+static void detune_slider_cb(lv_event_t *e)
+{
+	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+	struct synth_unison_cfg cfg = ctx->cached_unison;
+
+	cfg.detune_cents = (int16_t)lv_slider_get_value(ctx->detune_slider);
+	submit_unison(ctx, &cfg);
+}
+
+static void detune_dec_cb(lv_event_t *e)
+{
+	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+	struct synth_unison_cfg cfg = ctx->cached_unison;
+
+	if (cfg.detune_cents > SYNTH_DETUNE_MIN_CENTS) {
+		cfg.detune_cents--;
+		submit_unison(ctx, &cfg);
+	}
+}
+
+static void detune_inc_cb(lv_event_t *e)
+{
+	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+	struct synth_unison_cfg cfg = ctx->cached_unison;
+
+	if (cfg.detune_cents < SYNTH_DETUNE_MAX_CENTS) {
+		cfg.detune_cents++;
+		submit_unison(ctx, &cfg);
+	}
+}
+
+static void voice_reset_cb(lv_event_t *e)
+{
+	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
+	struct synth_unison_cfg cfg;
+	int patch_idx = synth_get_active_patch_idx();
+
+	if (synth_get_patch_default_unison(patch_idx, &cfg) == 0) {
+		submit_unison(ctx, &cfg);
+	}
+}
+
 static void midi_ch_dec_cb(lv_event_t *e)
 {
 	struct ui_ctx *ctx = (struct ui_ctx *)lv_event_get_user_data(e);
@@ -508,8 +689,6 @@ static void ui_build_main_screen(struct ui_ctx *ctx)
 {
 	lv_obj_t *scr = lv_screen_active();
 	lv_obj_t *title_lbl;
-	lv_obj_t *adsr_btn;
-	lv_obj_t *adsr_btn_lbl;
 	lv_obj_t *midi_card;
 	lv_obj_t *midi_lbl;
 	lv_obj_t *dec_btn;
@@ -535,24 +714,15 @@ static void ui_build_main_screen(struct ui_ctx *ctx)
 	lv_obj_set_pos(title_lbl, UI_SCREEN_PAD + 4, 10);
 
 	ctx->header_info_lbl = lv_label_create(scr);
-	snprintf(buf, sizeof(buf), "%u kHz | %uV",
+	snprintf(buf, sizeof(buf), "%uk|%uV",
 		 CONFIG_AUDIO_SAMPLE_RATE / 1000U, CONFIG_VOICECARD_VOICES);
 	lv_label_set_text(ctx->header_info_lbl, buf);
 	lv_obj_set_style_text_font(ctx->header_info_lbl, &lv_font_montserrat_14, 0);
 	lv_obj_set_style_text_color(ctx->header_info_lbl, lv_color_hex(UI_COLOR_TEXT_MUTED), 0);
-	lv_obj_align(ctx->header_info_lbl, LV_ALIGN_TOP_RIGHT, -104, 13);
+	lv_obj_set_pos(ctx->header_info_lbl, 232, 13);
 
-	adsr_btn = lv_button_create(scr);
-	lv_obj_set_size(adsr_btn, 86, 30);
-	lv_obj_align(adsr_btn, LV_ALIGN_TOP_RIGHT, -UI_SCREEN_PAD, 6);
-	lv_obj_set_style_bg_color(adsr_btn, lv_color_hex(UI_COLOR_BTN_ACTIVE), 0);
-	lv_obj_set_style_radius(adsr_btn, 6, 0);
-	lv_obj_add_event_cb(adsr_btn, nav_to_adsr_cb, LV_EVENT_CLICKED, ctx);
-	adsr_btn_lbl = lv_label_create(adsr_btn);
-	lv_label_set_text(adsr_btn_lbl, "ADSR >");
-	lv_obj_set_style_text_font(adsr_btn_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(adsr_btn_lbl, lv_color_hex(UI_COLOR_TEXT_DARK), 0);
-	lv_obj_center(adsr_btn_lbl);
+	(void)create_nav_button(scr, 320, 72, "ADSR", true, nav_to_adsr_cb, ctx);
+	(void)create_nav_button(scr, 398, 74, "VOICE", true, nav_to_voice_cb, ctx);
 
 	/* MIDI Channel Selector Card */
 	midi_card = lv_obj_create(scr);
@@ -680,10 +850,6 @@ static void ui_build_main_screen(struct ui_ctx *ctx)
 static void ui_build_adsr_screen(struct ui_ctx *ctx)
 {
 	lv_obj_t *scr = lv_obj_create(NULL);
-	lv_obj_t *back_btn;
-	lv_obj_t *back_lbl;
-	lv_obj_t *reset_btn;
-	lv_obj_t *reset_lbl;
 	lv_obj_t *adsr_card;
 	lv_obj_t *foot_card;
 	int32_t grid_y[UI_ADSR_GRID_LINES] = {
@@ -699,35 +865,16 @@ static void ui_build_adsr_screen(struct ui_ctx *ctx)
 	lv_obj_set_scrollable(scr, false);
 
 	/* Header bar */
-	back_btn = lv_button_create(scr);
-	lv_obj_set_size(back_btn, 86, 30);
-	lv_obj_set_pos(back_btn, UI_SCREEN_PAD, 6);
-	lv_obj_set_style_bg_color(back_btn, lv_color_hex(UI_COLOR_BTN_IDLE), 0);
-	lv_obj_set_style_radius(back_btn, 6, 0);
-	lv_obj_add_event_cb(back_btn, nav_to_main_cb, LV_EVENT_CLICKED, ctx);
-	back_lbl = lv_label_create(back_btn);
-	lv_label_set_text(back_lbl, "< MAIN");
-	lv_obj_set_style_text_font(back_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(back_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
-	lv_obj_center(back_lbl);
+	(void)create_nav_button(scr, UI_SCREEN_PAD, 66, "MAIN", false, nav_to_main_cb, ctx);
+	(void)create_nav_button(scr, 80, 70, "VOICE", false, nav_to_voice_cb, ctx);
 
 	ctx->adsr_title_lbl = lv_label_create(scr);
 	lv_label_set_text(ctx->adsr_title_lbl, "ADSR");
-	lv_obj_set_style_text_font(ctx->adsr_title_lbl, &lv_font_montserrat_18, 0);
+	lv_obj_set_style_text_font(ctx->adsr_title_lbl, &lv_font_montserrat_14, 0);
 	lv_obj_set_style_text_color(ctx->adsr_title_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
-	lv_obj_align(ctx->adsr_title_lbl, LV_ALIGN_TOP_MID, 0, 10);
+	lv_obj_align(ctx->adsr_title_lbl, LV_ALIGN_TOP_MID, 34, 13);
 
-	reset_btn = lv_button_create(scr);
-	lv_obj_set_size(reset_btn, 78, 30);
-	lv_obj_align(reset_btn, LV_ALIGN_TOP_RIGHT, -UI_SCREEN_PAD, 6);
-	lv_obj_set_style_bg_color(reset_btn, lv_color_hex(UI_COLOR_BTN_IDLE), 0);
-	lv_obj_set_style_radius(reset_btn, 6, 0);
-	lv_obj_add_event_cb(reset_btn, adsr_reset_cb, LV_EVENT_CLICKED, ctx);
-	reset_lbl = lv_label_create(reset_btn);
-	lv_label_set_text(reset_lbl, "RESET");
-	lv_obj_set_style_text_font(reset_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(reset_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
-	lv_obj_center(reset_lbl);
+	(void)create_nav_button(scr, 400, 72, "RESET", false, adsr_reset_cb, ctx);
 
 	/* Interactive Envelope Curve Card */
 	adsr_card = lv_obj_create(scr);
@@ -784,7 +931,7 @@ static void ui_build_adsr_screen(struct ui_ctx *ctx)
 
 	/* Compact Live Telemetry Footer */
 	foot_card = lv_obj_create(scr);
-	style_card(foot_card, UI_ADSR_FOOT_Y, UI_ADSR_FOOT_H);
+	style_card(foot_card, UI_FOOT_Y, UI_FOOT_H);
 
 	ctx->adsr_voices_lbl = lv_label_create(foot_card);
 	lv_obj_set_style_text_font(ctx->adsr_voices_lbl, &lv_font_montserrat_14, 0);
@@ -797,16 +944,149 @@ static void ui_build_adsr_screen(struct ui_ctx *ctx)
 	lv_obj_align(ctx->adsr_note_lbl, LV_ALIGN_RIGHT_MID, -4, 0);
 }
 
+static void ui_build_voice_screen(struct ui_ctx *ctx)
+{
+	lv_obj_t *scr = lv_obj_create(NULL);
+	lv_obj_t *unison_card;
+	lv_obj_t *unison_lbl;
+	lv_obj_t *detune_card;
+	lv_obj_t *detune_lbl;
+	lv_obj_t *dec_btn;
+	lv_obj_t *dec_lbl;
+	lv_obj_t *inc_btn;
+	lv_obj_t *inc_lbl;
+	lv_obj_t *foot_card;
+	char buf[UI_TEXT_BUF_LEN];
+
+	ctx->scr_voice = scr;
+
+	lv_obj_set_style_bg_color(scr, lv_color_hex(UI_COLOR_BG), 0);
+	lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+	lv_obj_set_scrollable(scr, false);
+
+	/* Header bar */
+	(void)create_nav_button(scr, UI_SCREEN_PAD, 66, "MAIN", false, nav_to_main_cb, ctx);
+	(void)create_nav_button(scr, 80, 66, "ADSR", false, nav_to_adsr_cb, ctx);
+
+	ctx->voice_title_lbl = lv_label_create(scr);
+	lv_label_set_text(ctx->voice_title_lbl, "VOICE");
+	lv_obj_set_style_text_font(ctx->voice_title_lbl, &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(ctx->voice_title_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	lv_obj_align(ctx->voice_title_lbl, LV_ALIGN_TOP_MID, 32, 13);
+
+	(void)create_nav_button(scr, 400, 72, "RESET", false, voice_reset_cb, ctx);
+
+	/* Unison Count Card */
+	unison_card = lv_obj_create(scr);
+	style_card(unison_card, UI_UNISON_CARD_Y, UI_UNISON_CARD_H);
+
+	unison_lbl = lv_label_create(unison_card);
+	lv_label_set_text(unison_lbl, "UNISON VOICES");
+	lv_obj_set_style_text_font(unison_lbl, &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(unison_lbl, lv_color_hex(UI_COLOR_TEXT_MUTED), 0);
+	lv_obj_set_pos(unison_lbl, 6, 4);
+
+	ctx->poly_info_lbl = lv_label_create(unison_card);
+	lv_obj_set_style_text_font(ctx->poly_info_lbl, &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(ctx->poly_info_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	lv_obj_align(ctx->poly_info_lbl, LV_ALIGN_TOP_RIGHT, -6, 4);
+
+	for (uint8_t i = 0U; i < PATCH_MAX_UNISON; i++) {
+		lv_obj_t *btn = lv_button_create(unison_card);
+		lv_obj_t *lbl = lv_label_create(btn);
+
+		lv_obj_set_size(btn, 102, 50);
+		lv_obj_set_pos(btn, 6 + ((int32_t)i * 112), 36);
+		lv_obj_set_style_radius(btn, 6, 0);
+		lv_obj_add_event_cb(btn, unison_btn_cb, LV_EVENT_CLICKED, ctx);
+
+		snprintf(buf, sizeof(buf), "%ux", (unsigned int)(i + 1U));
+		lv_label_set_text(lbl, buf);
+		lv_obj_set_style_text_font(lbl, &lv_font_montserrat_18, 0);
+		lv_obj_center(lbl);
+
+		ctx->unison_btns[i] = btn;
+		ctx->unison_lbls[i] = lbl;
+	}
+
+	/* Detune Spread Card */
+	detune_card = lv_obj_create(scr);
+	style_card(detune_card, UI_DETUNE_CARD_Y, UI_DETUNE_CARD_H);
+
+	detune_lbl = lv_label_create(detune_card);
+	lv_label_set_text(detune_lbl, "DETUNE SPREAD");
+	lv_obj_set_style_text_font(detune_lbl, &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(detune_lbl, lv_color_hex(UI_COLOR_TEXT_MUTED), 0);
+	lv_obj_set_pos(detune_lbl, 6, 6);
+
+	ctx->detune_val_lbl = lv_label_create(detune_card);
+	lv_obj_set_style_text_font(ctx->detune_val_lbl, &lv_font_montserrat_18, 0);
+	lv_obj_set_style_text_color(ctx->detune_val_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	lv_obj_align(ctx->detune_val_lbl, LV_ALIGN_TOP_RIGHT, -6, 4);
+
+	dec_btn = lv_button_create(detune_card);
+	lv_obj_set_size(dec_btn, 52, 42);
+	lv_obj_set_pos(dec_btn, 6, 46);
+	lv_obj_set_style_bg_color(dec_btn, lv_color_hex(UI_COLOR_BTN_IDLE), 0);
+	lv_obj_set_style_radius(dec_btn, 6, 0);
+	lv_obj_add_event_cb(dec_btn, detune_dec_cb, LV_EVENT_CLICKED, ctx);
+	dec_lbl = lv_label_create(dec_btn);
+	lv_label_set_text(dec_lbl, "-");
+	lv_obj_set_style_text_font(dec_lbl, &lv_font_montserrat_22, 0);
+	lv_obj_set_style_text_color(dec_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	lv_obj_center(dec_lbl);
+
+	ctx->detune_slider = lv_slider_create(detune_card);
+	lv_obj_set_pos(ctx->detune_slider, 74, 59);
+	lv_obj_set_size(ctx->detune_slider, 304, 16);
+	lv_slider_set_range(ctx->detune_slider, SYNTH_DETUNE_MIN_CENTS, SYNTH_DETUNE_MAX_CENTS);
+	lv_obj_set_style_bg_color(ctx->detune_slider, lv_color_hex(UI_COLOR_BAR_BG), LV_PART_MAIN);
+	lv_obj_set_style_bg_opa(ctx->detune_slider, LV_OPA_COVER, LV_PART_MAIN);
+	lv_obj_set_style_bg_color(ctx->detune_slider, lv_color_hex(UI_COLOR_BAR_FILL),
+				  LV_PART_INDICATOR);
+	lv_obj_set_style_bg_color(ctx->detune_slider, lv_color_hex(UI_COLOR_KNOB), LV_PART_KNOB);
+	lv_obj_set_style_pad_all(ctx->detune_slider, 6, LV_PART_KNOB);
+	lv_obj_add_event_cb(ctx->detune_slider, detune_slider_cb, LV_EVENT_VALUE_CHANGED, ctx);
+
+	inc_btn = lv_button_create(detune_card);
+	lv_obj_set_size(inc_btn, 52, 42);
+	lv_obj_align(inc_btn, LV_ALIGN_TOP_RIGHT, -6, 46);
+	lv_obj_set_style_bg_color(inc_btn, lv_color_hex(UI_COLOR_BTN_IDLE), 0);
+	lv_obj_set_style_radius(inc_btn, 6, 0);
+	lv_obj_add_event_cb(inc_btn, detune_inc_cb, LV_EVENT_CLICKED, ctx);
+	inc_lbl = lv_label_create(inc_btn);
+	lv_label_set_text(inc_lbl, "+");
+	lv_obj_set_style_text_font(inc_lbl, &lv_font_montserrat_22, 0);
+	lv_obj_set_style_text_color(inc_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	lv_obj_center(inc_lbl);
+
+	/* Compact Live Telemetry Footer */
+	foot_card = lv_obj_create(scr);
+	style_card(foot_card, UI_FOOT_Y, UI_FOOT_H);
+
+	ctx->voice_voices_lbl = lv_label_create(foot_card);
+	lv_obj_set_style_text_font(ctx->voice_voices_lbl, &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(ctx->voice_voices_lbl, lv_color_hex(UI_COLOR_TEXT_MAIN), 0);
+	lv_obj_align(ctx->voice_voices_lbl, LV_ALIGN_LEFT_MID, 4, 0);
+
+	ctx->voice_note_lbl = lv_label_create(foot_card);
+	lv_obj_set_style_text_font(ctx->voice_note_lbl, &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(ctx->voice_note_lbl, lv_color_hex(UI_COLOR_TEXT_MUTED), 0);
+	lv_obj_align(ctx->voice_note_lbl, LV_ALIGN_RIGHT_MID, -4, 0);
+}
+
 static void ui_refresh_stats(struct ui_ctx *ctx)
 {
 	struct synth_stats st;
 	struct synth_adsr_cfg adsr;
+	struct synth_unison_cfg unison;
 	uint8_t midi_ch;
 	char buf[UI_TEXT_BUF_LEN];
 	char note_str[UI_NOTE_STR_LEN];
 
 	synth_get_stats(&st);
 	synth_get_adsr(&adsr);
+	synth_get_unison(&unison);
 	midi_ch = midi_handler_get_channel();
 
 	if (!ctx->cache_valid || ctx->cached_midi_ch != midi_ch) {
@@ -815,6 +1095,12 @@ static void ui_refresh_stats(struct ui_ctx *ctx)
 
 	if (!ctx->cache_valid || ctx->cached_patch_idx != st.active_patch_idx) {
 		update_patch_ui(ctx, st.active_patch_idx);
+	}
+
+	if (!ctx->cache_valid ||
+	    ctx->cached_unison.unison_count != unison.unison_count ||
+	    ctx->cached_unison.detune_cents != unison.detune_cents) {
+		update_unison_ui(ctx, &unison, st.active_patch_idx);
 	}
 
 	if (ctx->active_handle == UI_ADSR_HANDLE_NONE &&
@@ -831,6 +1117,7 @@ static void ui_refresh_stats(struct ui_ctx *ctx)
 			 st.active_voices, st.max_voices);
 		lv_label_set_text(ctx->voices_lbl, buf);
 		lv_label_set_text(ctx->adsr_voices_lbl, buf);
+		lv_label_set_text(ctx->voice_voices_lbl, buf);
 		lv_bar_set_value(ctx->voices_bar, (int32_t)st.active_voices, LV_ANIM_OFF);
 		ctx->cached_active_voices = st.active_voices;
 	}
@@ -852,6 +1139,7 @@ static void ui_refresh_stats(struct ui_ctx *ctx)
 		if (st.last_note == SYNTH_NOTE_NONE) {
 			lv_label_set_text(ctx->last_note_lbl, "LAST NOTE: ---");
 			lv_label_set_text(ctx->adsr_note_lbl, "NOTE: ---");
+			lv_label_set_text(ctx->voice_note_lbl, "NOTE: ---");
 		} else {
 			harm_note_to_text_w_oct((uint8_t)st.last_note, false,
 						note_str, sizeof(note_str));
@@ -860,6 +1148,7 @@ static void ui_refresh_stats(struct ui_ctx *ctx)
 				 st.last_velocity, st.last_channel);
 			lv_label_set_text(ctx->last_note_lbl, buf);
 			lv_label_set_text(ctx->adsr_note_lbl, buf);
+			lv_label_set_text(ctx->voice_note_lbl, buf);
 		}
 		ctx->cached_last_note = st.last_note;
 		ctx->cached_last_velocity = st.last_velocity;
@@ -882,6 +1171,7 @@ static void ui_thread_fn(void *p1, void *p2, void *p3)
 
 	ui_build_main_screen(ctx);
 	ui_build_adsr_screen(ctx);
+	ui_build_voice_screen(ctx);
 	ui_refresh_stats(ctx);
 	lv_timer_handler();
 

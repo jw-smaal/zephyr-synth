@@ -25,10 +25,16 @@
 #define SYNTH_NOTE_NONE (-1)
 
 /** @brief ADSR UI/runtime parameter limits */
-#define SYNTH_ADSR_ATTACK_MAX_MS  2000U
-#define SYNTH_ADSR_DECAY_MAX_MS   2000U
+#define SYNTH_ADSR_ATTACK_MAX_MS   2000U
+#define SYNTH_ADSR_DECAY_MAX_MS    2000U
 #define SYNTH_ADSR_SUSTAIN_MAX_PCT 100U
-#define SYNTH_ADSR_RELEASE_MAX_MS 3000U
+#define SYNTH_ADSR_RELEASE_MAX_MS  3000U
+
+/** @brief Unison and detune UI/runtime parameter limits */
+#define SYNTH_UNISON_MIN           1U
+#define SYNTH_UNISON_MAX           PATCH_MAX_UNISON
+#define SYNTH_DETUNE_MIN_CENTS     0
+#define SYNTH_DETUNE_MAX_CENTS     50
 
 /**
  * @brief Event types for the synthesizer message queue
@@ -39,6 +45,7 @@ enum synth_event_type {
 	SYNTH_EVT_SET_PATCH,     /**< Change the globally active patch */
 	SYNTH_EVT_ALL_NOTES_OFF, /**< Release all currently sounding voices */
 	SYNTH_EVT_SET_ADSR,      /**< Update live ADSR envelope parameters */
+	SYNTH_EVT_SET_UNISON,    /**< Update live unison count and detune spread */
 };
 
 /**
@@ -49,6 +56,14 @@ struct synth_adsr_cfg {
 	uint16_t decay_ms;   /**< Decay time in milliseconds (0..2000) */
 	uint8_t sustain_pct; /**< Sustain level in percent (0..100) */
 	uint16_t release_ms; /**< Release time in milliseconds (0..3000) */
+};
+
+/**
+ * @brief Live unison voice stacking and detune configuration
+ */
+struct synth_unison_cfg {
+	uint8_t unison_count; /**< Stacked voices per note per layer (1..PATCH_MAX_UNISON) */
+	int16_t detune_cents; /**< Total detune spread across unison voices (0..50 cents) */
 };
 
 /**
@@ -87,11 +102,12 @@ struct patch {
  */
 struct synth_event {
 	enum synth_event_type type;
-	uint8_t patch_idx;          /**< Active patch index (NOTE_ON and SET_PATCH events) */
-	uint8_t channel;            /**< 1-based MIDI channel (1..16) for telemetry */
-	uint8_t note;               /**< MIDI note number */
-	uint8_t velocity;           /**< MIDI velocity */
-	struct synth_adsr_cfg adsr; /**< Envelope settings (SYNTH_EVT_SET_ADSR) */
+	uint8_t patch_idx;              /**< Active patch index (NOTE_ON and SET_PATCH events) */
+	uint8_t channel;                /**< 1-based MIDI channel (1..16) for telemetry */
+	uint8_t note;                   /**< MIDI note number */
+	uint8_t velocity;               /**< MIDI velocity */
+	struct synth_adsr_cfg adsr;     /**< Envelope settings (SYNTH_EVT_SET_ADSR) */
+	struct synth_unison_cfg unison; /**< Unison settings (SYNTH_EVT_SET_UNISON) */
 };
 
 /**
@@ -184,5 +200,23 @@ void synth_get_adsr(struct synth_adsr_cfg *cfg);
  * @return 0 on success, -EINVAL if idx is out of range or cfg is NULL
  */
 int synth_get_patch_default_adsr(int idx, struct synth_adsr_cfg *cfg);
+
+/**
+ * @brief Read the currently active unison and detune configuration.
+ *
+ * Safe to call from any thread context (lock-free atomic reads).
+ *
+ * @param cfg Destination structure to populate (ignored if NULL)
+ */
+void synth_get_unison(struct synth_unison_cfg *cfg);
+
+/**
+ * @brief Read the factory default unison and detune configuration for a patch.
+ *
+ * @param idx Patch index
+ * @param cfg Destination structure to populate
+ * @return 0 on success, -EINVAL if idx is out of range or cfg is NULL
+ */
+int synth_get_patch_default_unison(int idx, struct synth_unison_cfg *cfg);
 
 #endif /* SYNTH_ENGINE_H */
