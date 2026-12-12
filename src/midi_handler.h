@@ -12,11 +12,40 @@
 #ifndef MIDI_HANDLER_H
 #define MIDI_HANDLER_H
 
+#include <stdint.h>
+
+/** @brief Receive MIDI messages on all channels (1 to 16) */
+#define MIDI_CHANNEL_OMNI 0U
+
+/** @brief Lowest selectable 1-based MIDI channel */
+#define MIDI_CHANNEL_MIN  1U
+
+/** @brief Highest selectable 1-based MIDI channel */
+#define MIDI_CHANNEL_MAX  16U
+
 /**
  * @brief Initialize the MIDI input system
  *
  * @return 0 on success, negative error code on failure
  */
 int midi_system_init(void);
+
+/**
+ * @brief Set the active incoming MIDI channel filter.
+ *
+ * Values 1 to 16 restrict note processing to that channel.
+ * MIDI_CHANNEL_OMNI (0) accepts notes on all channels.
+ * Changing the channel releases all currently sounding voices.
+ *
+ * @param channel MIDI_CHANNEL_OMNI or 1..16
+ */
+void midi_handler_set_channel(uint8_t channel);
+
+/**
+ * @brief Get the currently configured incoming MIDI channel filter.
+ *
+ * @return MIDI_CHANNEL_OMNI (0) or 1..16
+ */
+uint8_t midi_handler_get_channel(void);
 
 #endif /* MIDI_HANDLER_H */

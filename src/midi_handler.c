@@ -23,6 +23,26 @@ LOG_MODULE_DECLARE(midi_synth, CONFIG_LOG_DEFAULT_LEVEL);
 /** @brief Buffer length for formatted MIDI note names in debug logs. */
 #define MIDI_NOTE_TEXT_BUF_SIZE 8U
 
+/** @brief Incoming MIDI channel filter (MIDI_CHANNEL_OMNI or 1..16). */
+struct midi_handler_state {
+	atomic_t rx_channel;
+};
+
+static struct midi_handler_state m_midi_state = {
+	.rx_channel = ATOMIC_INIT(MIDI_CHANNEL_OMNI),
+};
+
+static bool midi_channel_matches(uint8_t zero_based_ch)
+{
+	uint8_t selected = (uint8_t)atomic_get(&m_midi_state.rx_channel);
+
+	if (selected == MIDI_CHANNEL_OMNI) {
+		return true;
+	}
+
+	return (zero_based_ch + 1U) == selected;
+}
+
 /**
  * @brief Callback for MIDI Note On events
  */
@@ -30,15 +50,20 @@ static void midi_note_on_cb(uint8_t group, uint8_t channel, uint8_t note,
 			    uint8_t velocity, void *user_data)
 {
 	char note_str[MIDI_NOTE_TEXT_BUF_SIZE];
-	struct synth_event evt = {
-		.type = SYNTH_EVT_NOTE_ON,
-		.note = note,
-		.velocity = velocity,
-		.patch_idx = (uint8_t)synth_get_active_patch_idx(),
-	};
+	struct synth_event evt;
 
 	ARG_UNUSED(group);
 	ARG_UNUSED(user_data);
+
+	if (!midi_channel_matches(channel)) {
+		return;
+	}
+
+	evt.type = SYNTH_EVT_NOTE_ON;
+	evt.note = note;
+	evt.velocity = velocity;
+	evt.channel = (uint8_t)(channel + 1U);
+	evt.patch_idx = (uint8_t)synth_get_active_patch_idx();
 
 	synth_submit_event(&evt);
 
@@ -54,14 +79,20 @@ static void midi_note_off_cb(uint8_t group, uint8_t channel, uint8_t note,
 			     uint8_t velocity, void *user_data)
 {
 	char note_str[MIDI_NOTE_TEXT_BUF_SIZE];
-	struct synth_event evt = {
-		.type = SYNTH_EVT_NOTE_OFF,
-		.note = note,
-		.velocity = velocity,
-	};
+	struct synth_event evt;
 
 	ARG_UNUSED(group);
 	ARG_UNUSED(user_data);
+
+	if (!midi_channel_matches(channel)) {
+		return;
+	}
+
+	evt.type = SYNTH_EVT_NOTE_OFF;
+	evt.note = note;
+	evt.velocity = velocity;
+	evt.channel = (uint8_t)(channel + 1U);
+	evt.patch_idx = 0U;
 
 	synth_submit_event(&evt);
 
@@ -129,4 +160,37 @@ int midi_system_init(void)
 	k_thread_start(midi_tid);
 
 	return 0;
+}
+
+void midi_handler_set_channel(uint8_t channel)
+{
+	struct synth_event evt;
+
+	if (channel > MIDI_CHANNEL_MAX) {
+		return;
+	}
+
+	if ((uint8_t)atomic_get(&m_midi_state.rx_channel) == channel) {
+		return;
+	}
+
+	atomic_set(&m_midi_state.rx_channel, (atomic_val_t)channel);
+
+	evt.type = SYNTH_EVT_ALL_NOTES_OFF;
+	evt.patch_idx = 0U;
+	evt.channel = channel;
+	evt.note = 0U;
+	evt.velocity = 0U;
+	synth_submit_event(&evt);
+
+	if (channel == MIDI_CHANNEL_OMNI) {
+		LOG_INF("MIDI RX channel -> OMNI");
+	} else {
+		LOG_INF("MIDI RX channel -> %u", channel);
+	}
+}
+
+uint8_t midi_handler_get_channel(void)
+{
+	return (uint8_t)atomic_get(&m_midi_state.rx_channel);
 }

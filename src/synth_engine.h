@@ -21,13 +21,34 @@
 /** @brief Maximum unison voices per note per layer */
 #define PATCH_MAX_UNISON 4
 
+/** @brief Sentinel value indicating no MIDI note has been received yet */
+#define SYNTH_NOTE_NONE (-1)
+
+/** @brief ADSR UI/runtime parameter limits */
+#define SYNTH_ADSR_ATTACK_MAX_MS  2000U
+#define SYNTH_ADSR_DECAY_MAX_MS   2000U
+#define SYNTH_ADSR_SUSTAIN_MAX_PCT 100U
+#define SYNTH_ADSR_RELEASE_MAX_MS 3000U
+
 /**
  * @brief Event types for the synthesizer message queue
  */
 enum synth_event_type {
 	SYNTH_EVT_NOTE_ON,
 	SYNTH_EVT_NOTE_OFF,
-	SYNTH_EVT_SET_PATCH, /**< Change the globally active patch */
+	SYNTH_EVT_SET_PATCH,     /**< Change the globally active patch */
+	SYNTH_EVT_ALL_NOTES_OFF, /**< Release all currently sounding voices */
+	SYNTH_EVT_SET_ADSR,      /**< Update live ADSR envelope parameters */
+};
+
+/**
+ * @brief Human-readable ADSR envelope settings (milliseconds and percentage)
+ */
+struct synth_adsr_cfg {
+	uint16_t attack_ms;  /**< Attack time in milliseconds (0..2000) */
+	uint16_t decay_ms;   /**< Decay time in milliseconds (0..2000) */
+	uint8_t sustain_pct; /**< Sustain level in percent (0..100) */
+	uint16_t release_ms; /**< Release time in milliseconds (0..3000) */
 };
 
 /**
@@ -66,9 +87,25 @@ struct patch {
  */
 struct synth_event {
 	enum synth_event_type type;
-	uint8_t patch_idx; /**< Active patch index (NOTE_ON and SET_PATCH events) */
-	uint8_t note;      /**< MIDI note number */
-	uint8_t velocity;  /**< MIDI velocity */
+	uint8_t patch_idx;          /**< Active patch index (NOTE_ON and SET_PATCH events) */
+	uint8_t channel;            /**< 1-based MIDI channel (1..16) for telemetry */
+	uint8_t note;               /**< MIDI note number */
+	uint8_t velocity;           /**< MIDI velocity */
+	struct synth_adsr_cfg adsr; /**< Envelope settings (SYNTH_EVT_SET_ADSR) */
+};
+
+/**
+ * @brief Snapshot of internal synthesizer runtime statistics
+ */
+struct synth_stats {
+	uint32_t active_voices; /**< Number of voices currently sounding */
+	uint32_t max_voices;    /**< Total voice slots available */
+	uint32_t peak_voices;   /**< Highest simultaneous active voice count */
+	uint32_t voice_steals;  /**< Total voice stealing occurrences */
+	int active_patch_idx;   /**< Currently active patch index */
+	int last_note;          /**< Last MIDI note received, or SYNTH_NOTE_NONE */
+	uint8_t last_velocity;  /**< Velocity of last Note On event */
+	uint8_t last_channel;   /**< 1-based MIDI channel of last Note On event */
 };
 
 /**
@@ -120,5 +157,32 @@ const struct patch *synth_get_patch(int idx);
  * @return Number of entries in the internal patch table
  */
 int synth_get_patch_count(void);
+
+/**
+ * @brief Read a lock-free snapshot of synthesizer runtime statistics.
+ *
+ * Safe to call from any thread context without blocking the audio thread.
+ *
+ * @param stats Destination structure to populate (ignored if NULL)
+ */
+void synth_get_stats(struct synth_stats *stats);
+
+/**
+ * @brief Read the currently active ADSR envelope configuration.
+ *
+ * Safe to call from any thread context (lock-free atomic reads).
+ *
+ * @param cfg Destination structure to populate (ignored if NULL)
+ */
+void synth_get_adsr(struct synth_adsr_cfg *cfg);
+
+/**
+ * @brief Read the factory default ADSR configuration for a patch.
+ *
+ * @param idx Patch index
+ * @param cfg Destination structure to populate
+ * @return 0 on success, -EINVAL if idx is out of range or cfg is NULL
+ */
+int synth_get_patch_default_adsr(int idx, struct synth_adsr_cfg *cfg);
 
 #endif /* SYNTH_ENGINE_H */

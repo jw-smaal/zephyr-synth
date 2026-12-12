@@ -68,10 +68,25 @@ struct voice_card {
 struct synth_state {
 	struct voice_card voices[MAX_VOICES];
 	uint32_t note_counter;
-	atomic_t active_patch_idx; /**< Global active patch index (atomic) */
+	struct adsr_param active_env;   /**< Live ADSR durations in samples (audio thread) */
+	q15_t active_sustain_level;     /**< Live sustain level in Q15 (audio thread) */
+	atomic_t active_patch_idx;      /**< Global active patch index (atomic) */
+	atomic_t active_voices;         /**< Currently sounding voice count (atomic) */
+	atomic_t peak_voices;           /**< High-water mark of active voices (atomic) */
+	atomic_t voice_steals;          /**< Total voice steal events (atomic) */
+	atomic_t last_note;             /**< Last Note On MIDI note or SYNTH_NOTE_NONE */
+	atomic_t last_velocity;         /**< Last Note On velocity (atomic) */
+	atomic_t last_channel;          /**< Last Note On 1-based MIDI channel (atomic) */
+	atomic_t adsr_attack_ms;        /**< Active attack time in ms (atomic) */
+	atomic_t adsr_decay_ms;         /**< Active decay time in ms (atomic) */
+	atomic_t adsr_sustain_pct;      /**< Active sustain level in percent (atomic) */
+	atomic_t adsr_release_ms;       /**< Active release time in ms (atomic) */
 };
 
-#define MS_TO_SAMPLES(ms) (((uint64_t)(ms) * CONFIG_AUDIO_SAMPLE_RATE) / 1000)
+#define MS_TO_SAMPLES(ms)  (((uint64_t)(ms) * CONFIG_AUDIO_SAMPLE_RATE) / 1000U)
+#define SAMPLES_TO_MS(smp) ((uint16_t)(((uint64_t)(smp) * 1000U) / CONFIG_AUDIO_SAMPLE_RATE))
+#define Q15_MAX_VAL        32767U
+#define DEFAULT_SUSTAIN_PCT 98U
 
 /**
  * @brief Presets table
@@ -194,9 +209,63 @@ static const int16_t *const wave_table[SYNTH_WAVE_COUNT] = {
 static struct synth_state m_synth_state = {
 	.note_counter = 0,
 	.active_patch_idx = ATOMIC_INIT(0),
+	.active_voices = ATOMIC_INIT(0),
+	.peak_voices = ATOMIC_INIT(0),
+	.voice_steals = ATOMIC_INIT(0),
+	.last_note = ATOMIC_INIT(SYNTH_NOTE_NONE),
+	.last_velocity = ATOMIC_INIT(0),
+	.last_channel = ATOMIC_INIT(0),
 };
 
 #define SUSTAIN_LEVEL 32000U
+
+static void apply_adsr_cfg(const struct synth_adsr_cfg *cfg)
+{
+	uint16_t attack_ms = cfg->attack_ms;
+	uint16_t decay_ms = cfg->decay_ms;
+	uint8_t sustain_pct = cfg->sustain_pct;
+	uint16_t release_ms = cfg->release_ms;
+
+	if (attack_ms > SYNTH_ADSR_ATTACK_MAX_MS) {
+		attack_ms = SYNTH_ADSR_ATTACK_MAX_MS;
+	}
+	if (decay_ms > SYNTH_ADSR_DECAY_MAX_MS) {
+		decay_ms = SYNTH_ADSR_DECAY_MAX_MS;
+	}
+	if (sustain_pct > SYNTH_ADSR_SUSTAIN_MAX_PCT) {
+		sustain_pct = SYNTH_ADSR_SUSTAIN_MAX_PCT;
+	}
+	if (release_ms > SYNTH_ADSR_RELEASE_MAX_MS) {
+		release_ms = SYNTH_ADSR_RELEASE_MAX_MS;
+	}
+
+	m_synth_state.active_env.attack = (uint32_t)MS_TO_SAMPLES(attack_ms);
+	m_synth_state.active_env.decay = (uint32_t)MS_TO_SAMPLES(decay_ms);
+	m_synth_state.active_env.sustain = 0xffffffffU;
+	m_synth_state.active_env.release = (uint32_t)MS_TO_SAMPLES(release_ms);
+	m_synth_state.active_env.end = 0U;
+	m_synth_state.active_sustain_level =
+		(q15_t)(((uint32_t)sustain_pct * Q15_MAX_VAL) / 100U);
+
+	for (int i = 0; i < MAX_VOICES; i++) {
+		m_synth_state.voices[i].envelope.sustain_level =
+			m_synth_state.active_sustain_level;
+	}
+
+	atomic_set(&m_synth_state.adsr_attack_ms, (atomic_val_t)attack_ms);
+	atomic_set(&m_synth_state.adsr_decay_ms, (atomic_val_t)decay_ms);
+	atomic_set(&m_synth_state.adsr_sustain_pct, (atomic_val_t)sustain_pct);
+	atomic_set(&m_synth_state.adsr_release_ms, (atomic_val_t)release_ms);
+}
+
+static void load_patch_adsr(int patch_idx)
+{
+	struct synth_adsr_cfg cfg;
+
+	if (synth_get_patch_default_adsr(patch_idx, &cfg) == 0) {
+		apply_adsr_cfg(&cfg);
+	}
+}
 
 void synth_engine_init(void)
 {
@@ -214,6 +283,13 @@ void synth_engine_init(void)
 		m_synth_state.voices[i].pan_r = 32767;
 	}
 	atomic_set(&m_synth_state.active_patch_idx, 0);
+	atomic_set(&m_synth_state.active_voices, 0);
+	atomic_set(&m_synth_state.peak_voices, 0);
+	atomic_set(&m_synth_state.voice_steals, 0);
+	atomic_set(&m_synth_state.last_note, SYNTH_NOTE_NONE);
+	atomic_set(&m_synth_state.last_velocity, 0);
+	atomic_set(&m_synth_state.last_channel, 0);
+	load_patch_adsr(0);
 	LOG_INF("Synth Engine Initialized");
 }
 
@@ -235,11 +311,15 @@ static int count_active_voices(void)
 	return active;
 }
 
-static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx)
+static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx, uint8_t channel)
 {
 	if (patch_idx >= ARRAY_SIZE(g_patches)) {
 		return;
 	}
+
+	atomic_set(&m_synth_state.last_note, (atomic_val_t)note);
+	atomic_set(&m_synth_state.last_velocity, (atomic_val_t)velocity);
+	atomic_set(&m_synth_state.last_channel, (atomic_val_t)channel);
 
 	const struct patch *p = &g_patches[patch_idx];
 	uint8_t total_voices_needed = p->layer_count * p->unison_count;
@@ -268,7 +348,10 @@ static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx)
 			for (int i = 0; i < MAX_VOICES; i++) {
 				if (m_synth_state.voices[i].envelope.state == END) {
 					voice_to_use = i;
-					adsr_trigger_on(&m_synth_state.voices[i].envelope, p->env);
+					m_synth_state.voices[i].envelope.sustain_level =
+						m_synth_state.active_sustain_level;
+					adsr_trigger_on(&m_synth_state.voices[i].envelope,
+							m_synth_state.active_env);
 					break;
 				}
 			}
@@ -308,7 +391,11 @@ static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx)
 
 			/* Reset envelope state if voice was stolen */
 			if (needs_reset && voice_to_use != -1) {
-				adsr_trigger_on(&m_synth_state.voices[voice_to_use].envelope, p->env);
+				atomic_inc(&m_synth_state.voice_steals);
+				m_synth_state.voices[voice_to_use].envelope.sustain_level =
+					m_synth_state.active_sustain_level;
+				adsr_trigger_on(&m_synth_state.voices[voice_to_use].envelope,
+						m_synth_state.active_env);
 			}
 
 			if (voice_to_use != -1) {
@@ -349,14 +436,11 @@ static void handle_note_on(uint8_t note, uint8_t velocity, uint8_t patch_idx)
 
 static void handle_note_off(uint8_t note)
 {
-	int patch_idx = (int)atomic_get(&m_synth_state.active_patch_idx);
-	const struct patch *active_patch = &g_patches[patch_idx];
-
 	for (int i = 0; i < MAX_VOICES; i++) {
 		struct voice_card *v_ptr = &m_synth_state.voices[i];
 
 		if (v_ptr->note == note && v_ptr->envelope.state != END) {
-			adsr_trigger_off(&v_ptr->envelope, active_patch->env);
+			adsr_trigger_off(&v_ptr->envelope, m_synth_state.active_env);
 			LOG_DBG("Voice Off: Note %d -> Slot %d (Active: %d/%d)",
 				note, i, count_active_voices(), MAX_VOICES);
 		}
@@ -373,6 +457,7 @@ static void handle_set_patch(uint8_t patch_idx)
 	}
 
 	atomic_set(&m_synth_state.active_patch_idx, (atomic_val_t)patch_idx);
+	load_patch_adsr((int)patch_idx);
 
 	const struct patch *p = &g_patches[patch_idx];
 
@@ -385,17 +470,35 @@ static void handle_set_patch(uint8_t patch_idx)
 	LOG_INF("Patch -> %s", p->name);
 }
 
+static void handle_all_notes_off(void)
+{
+	for (int i = 0; i < MAX_VOICES; i++) {
+		struct voice_card *v_ptr = &m_synth_state.voices[i];
+
+		if (v_ptr->envelope.state != END) {
+			adsr_trigger_off(&v_ptr->envelope, m_synth_state.active_env);
+		}
+		if (v_ptr->envelope.state == END) {
+			v_ptr->gate_open = false;
+		}
+	}
+}
+
 static void process_events(void)
 {
 	struct synth_event evt;
 
 	while (k_msgq_get(&synth_evt_queue, &evt, K_NO_WAIT) == 0) {
 		if (evt.type == SYNTH_EVT_NOTE_ON) {
-			handle_note_on(evt.note, evt.velocity, evt.patch_idx);
+			handle_note_on(evt.note, evt.velocity, evt.patch_idx, evt.channel);
 		} else if (evt.type == SYNTH_EVT_NOTE_OFF) {
 			handle_note_off(evt.note);
 		} else if (evt.type == SYNTH_EVT_SET_PATCH) {
 			handle_set_patch(evt.patch_idx);
+		} else if (evt.type == SYNTH_EVT_ALL_NOTES_OFF) {
+			handle_all_notes_off();
+		} else if (evt.type == SYNTH_EVT_SET_ADSR) {
+			apply_adsr_cfg(&evt.adsr);
 		}
 	}
 }
@@ -418,14 +521,54 @@ int synth_get_patch_count(void)
 	return (int)ARRAY_SIZE(g_patches);
 }
 
+void synth_get_stats(struct synth_stats *stats)
+{
+	if (stats == NULL) {
+		return;
+	}
+
+	stats->active_voices = (uint32_t)atomic_get(&m_synth_state.active_voices);
+	stats->max_voices = (uint32_t)MAX_VOICES;
+	stats->peak_voices = (uint32_t)atomic_get(&m_synth_state.peak_voices);
+	stats->voice_steals = (uint32_t)atomic_get(&m_synth_state.voice_steals);
+	stats->active_patch_idx = (int)atomic_get(&m_synth_state.active_patch_idx);
+	stats->last_note = (int)atomic_get(&m_synth_state.last_note);
+	stats->last_velocity = (uint8_t)atomic_get(&m_synth_state.last_velocity);
+	stats->last_channel = (uint8_t)atomic_get(&m_synth_state.last_channel);
+}
+
+void synth_get_adsr(struct synth_adsr_cfg *cfg)
+{
+	if (cfg == NULL) {
+		return;
+	}
+
+	cfg->attack_ms = (uint16_t)atomic_get(&m_synth_state.adsr_attack_ms);
+	cfg->decay_ms = (uint16_t)atomic_get(&m_synth_state.adsr_decay_ms);
+	cfg->sustain_pct = (uint8_t)atomic_get(&m_synth_state.adsr_sustain_pct);
+	cfg->release_ms = (uint16_t)atomic_get(&m_synth_state.adsr_release_ms);
+}
+
+int synth_get_patch_default_adsr(int idx, struct synth_adsr_cfg *cfg)
+{
+	if (cfg == NULL || idx < 0 || idx >= (int)ARRAY_SIZE(g_patches)) {
+		return -EINVAL;
+	}
+
+	const struct patch *p = &g_patches[idx];
+
+	cfg->attack_ms = SAMPLES_TO_MS(p->env.attack);
+	cfg->decay_ms = SAMPLES_TO_MS(p->env.decay);
+	cfg->sustain_pct = DEFAULT_SUSTAIN_PCT;
+	cfg->release_ms = SAMPLES_TO_MS(p->env.release);
+
+	return 0;
+}
+
 void synth_engine_render_block(int16_t *buffer, uint32_t samples)
 {
 	/* Process any pending events before rendering the block */
 	process_events();
-
-	/* Get the active patch to use its envelope parameters */
-	int patch_idx = (int)atomic_get(&m_synth_state.active_patch_idx);
-	const struct patch *active_patch = &g_patches[patch_idx];
 
 	uint32_t rendered = 0;
 
@@ -434,7 +577,8 @@ void synth_engine_render_block(int16_t *buffer, uint32_t samples)
 
 		/* Process the ADSR values for all voices at the control rate */
 		for (int v = 0; v < MAX_VOICES; v++) {
-			adsr_process(&m_synth_state.voices[v].envelope, active_patch->env, chunk, true);
+			adsr_process(&m_synth_state.voices[v].envelope,
+				     m_synth_state.active_env, chunk, true);
 		}
 
 		/* Render audio samples for the current control period */
@@ -468,5 +612,13 @@ void synth_engine_render_block(int16_t *buffer, uint32_t samples)
 		}
 
 		rendered += chunk;
+	}
+
+	/* Update lock-free active and peak voice telemetry */
+	int active = count_active_voices();
+
+	atomic_set(&m_synth_state.active_voices, (atomic_val_t)active);
+	if (active > (int)atomic_get(&m_synth_state.peak_voices)) {
+		atomic_set(&m_synth_state.peak_voices, (atomic_val_t)active);
 	}
 }

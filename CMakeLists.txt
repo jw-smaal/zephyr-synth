@@ -3,6 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20.0)
 set(BOARD frdm_mcxn947/mcxn947/cpu0 CACHE STRING "Target board")
+set(SHIELD lcd_par_s035_8080 CACHE STRING "Target shield")
 #set(KCONFIG_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/Kconfig)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(midi-synth)
@@ -24,6 +25,7 @@ target_sources(app PRIVATE
     src/midi_handler.c
     src/adsr.c
     src/waveform_selector.c
+    src/ui_display.c
 )
 
 target_include_directories(app PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/include)

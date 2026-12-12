@@ -16,6 +16,7 @@
 #include "synth_engine.h"
 #include "midi_handler.h"
 #include "waveform_selector.h"
+#include "ui_display.h"
 
 LOG_MODULE_REGISTER(midi_synth, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -125,6 +126,12 @@ int main(void)
 	if (ret < 0) {
 		LOG_ERR("Waveform selector initialization failed: %d", ret);
 		return ret;
+	}
+
+	/* Initialize PAR-LCD LVGL UI */
+	ret = ui_display_init();
+	if (ret < 0) {
+		LOG_WRN("UI display initialization failed: %d (continuing headless)", ret);
 	}
 
 	/* Start Clocks (via RX) */
