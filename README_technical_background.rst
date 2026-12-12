@@ -37,13 +37,14 @@ interrupt service routine that coordinate through message queues and drivers.
 
 * Source File: `src/midi_handler.c <file:///Users/smaal/zephyr-workspace/midi-synth/src/midi_handler.c>`_
 * Entry Point: `midi_thread_fn <file:///Users/smaal/zephyr-workspace/midi-synth/src/midi_handler.c#L64-L74>`_
-* Priority: 5 (preemptible)
-* Description: Runs a blocking loop invoking ``midi1_serial_receiveparser`` over
-  the UART serial interface. On receiving Note On or Note Off events, the driver
+* Priority: 0 (preemptible)
+* Description: Runs a blocking loop invoking ``midi_process()`` on the
+  ``zephyr,midi-uart`` device and dispatching received Universal MIDI Packets
+  via ``midi_msg_dispatch()``. On receiving Note On or Note Off events, the
   callbacks construct ``synth_event`` structures and push them onto the
-  synthesiser message queue. The waveform field of each Note On event is
-  populated by calling ``synth_get_active_wave()``, so new notes always use the
-  waveform currently selected by SW2.
+  synthesiser message queue. The patch index of each Note On event is
+  populated by calling ``synth_get_active_patch_idx()``, so new notes always
+  use the patch currently selected by SW2.
 
 4. SW2 GPIO ISR (Waveform Selector)
 =====================================

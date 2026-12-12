@@ -73,10 +73,12 @@ Software Architecture
 
 The system consists of four execution contexts:
 
-1.  **MIDI Thread (Priority 5)**: Utilises the ``midi1_serial`` driver to parse
-    incoming UART bytes. On Note On/Off events, constructs a ``synth_event`` and
-    posts it to the synthesiser message queue. The waveform field of each Note On
-    event is populated from ``synth_get_active_wave()``.
+1.  **MIDI Thread (Priority 0)**: Utilises the ``zephyr,midi-uart`` driver
+    (``midi_process()`` and ``midi_msg_dispatch()``) to parse incoming UART
+    bytes into Universal MIDI Packets. On Note On/Off events, constructs a
+    ``synth_event`` and posts it to the synthesiser message queue. The patch
+    index of each Note On event is populated from
+    ``synth_get_active_patch_idx()``.
 
 2.  **Audio Thread (Priority -2)**: Allocates 128-sample frames from an internal
     memory slab, invokes ``synth_engine_render_block()`` to fill the buffer with

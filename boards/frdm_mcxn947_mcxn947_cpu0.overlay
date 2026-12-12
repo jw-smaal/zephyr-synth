@@ -8,12 +8,6 @@
 		i2s-tx = &sai1;
 		sw2    = &user_button_2;
 	};
-
-	midi0: midi0 {
-		status = "okay";
-		compatible = "midi1_serial";
-		uart = <&flexcomm2_lpuart2>;
-	};
 };
 
 /* Enable SW2 (defined but disabled in the upstream board DTSI) */
@@ -33,6 +27,12 @@
 &flexcomm2_lpuart2 {
 	status = "okay";
 	current-speed = <31250>;
+
+	midi0: midi {
+		compatible = "zephyr,midi-uart";
+		ump-group = <0>;
+		status = "okay";
+	};
 };
 
 &pinctrl {
