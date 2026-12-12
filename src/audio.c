@@ -96,7 +96,11 @@ static void audio_thread_fn(void *p1, void *p2, void *p3)
 	}
 }
 
-K_THREAD_DEFINE(audio_tid, 2048, audio_thread_fn, NULL, NULL, NULL, 1, 0, K_TICKS_FOREVER);
+#define AUDIO_THREAD_STACK_SIZE 2048
+#define AUDIO_THREAD_PRIORITY   (-2)
+
+K_THREAD_DEFINE(audio_tid, AUDIO_THREAD_STACK_SIZE, audio_thread_fn,
+		NULL, NULL, NULL, AUDIO_THREAD_PRIORITY, 0, K_TICKS_FOREVER);
 
 int audio_system_init(void)
 {
