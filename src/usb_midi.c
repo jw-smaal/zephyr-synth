@@ -12,6 +12,13 @@
  * Common/Real-Time, MT=3 SysEx7) with automatic USB MIDI 1.0 Alt Setting 0
  * fallback for legacy hosts.
  *
+ * @note USB MIDI 2.0 class setup and UMP Stream Responder integration are
+ *       based on the Zephyr USB MIDI sample by Titouan Christophe
+ *       (Copyright (c) 2024 Titouan Christophe, Apache-2.0). USB device stack
+ *       descriptor and configuration boilerplate is based on Zephyr's
+ *       ``samples/subsys/usb/common/sample_usbd_init.c``
+ *       (Copyright (c) 2023 Nordic Semiconductor ASA, Apache-2.0).
+ *
  * @author Jan-Willem Smaal <usenet@gispen.org>
  * @date 2026-12-13
  */
