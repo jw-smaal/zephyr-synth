@@ -43,6 +43,9 @@ static bool midi_channel_matches(uint8_t zero_based_ch)
 	return (zero_based_ch + 1U) == selected;
 }
 
+static void midi_note_off_cb(uint8_t group, uint8_t channel, uint8_t note,
+			     uint8_t velocity, void *user_data);
+
 /**
  * @brief Callback for MIDI Note On events
  */
@@ -51,6 +54,11 @@ static void midi_note_on_cb(uint8_t group, uint8_t channel, uint8_t note,
 {
 	char note_str[MIDI_NOTE_TEXT_BUF_SIZE];
 	struct synth_event evt;
+
+	if (velocity == 0U) {
+		midi_note_off_cb(group, channel, note, 0U, user_data);
+		return;
+	}
 
 	ARG_UNUSED(group);
 	ARG_UNUSED(user_data);
@@ -106,12 +114,18 @@ static const struct midi_msg_callbacks midi_msg_cbs = {
 	.note_off = midi_note_off_cb,
 };
 
+void midi_handler_rx_ump(const struct midi_ump ump)
+{
+	(void)midi_msg_dispatch(&midi_msg_cbs, ump, NULL);
+}
+
 static void midi_rx_packet_cb(const struct device *dev, const struct midi_ump ump,
 			      void *user_data)
 {
 	ARG_UNUSED(dev);
+	ARG_UNUSED(user_data);
 
-	(void)midi_msg_dispatch(&midi_msg_cbs, ump, user_data);
+	midi_handler_rx_ump(ump);
 }
 
 static const struct midi_ops midi_ops = {

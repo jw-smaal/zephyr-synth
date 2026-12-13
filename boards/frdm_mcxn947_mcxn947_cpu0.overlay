@@ -8,6 +8,20 @@
 		i2s-tx = &sai1;
 		sw2    = &user_button_2;
 	};
+
+	usb_midi: usb_midi {
+		compatible = "zephyr,midi2-device";
+		status = "okay";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		label = "Zephyrphonic";
+
+		midi_in_out@0 {
+			reg = <0 1>;
+			protocol = "midi1-up-to-128b";
+			label = "Zephyrphonic MIDI";
+		};
+	};
 };
 
 /* Enable SW2 (defined but disabled in the upstream board DTSI) */

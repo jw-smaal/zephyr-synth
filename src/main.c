@@ -15,6 +15,7 @@
 #include "audio.h"
 #include "synth_engine.h"
 #include "midi_handler.h"
+#include "usb_midi.h"
 #include "waveform_selector.h"
 #include "ui_display.h"
 
@@ -119,6 +120,13 @@ int main(void)
 	if (ret < 0) {
 		LOG_ERR("MIDI system initialization failed: %d", ret);
 		return ret;
+	}
+
+	/* Initialize USB MIDI 2.0 Device */
+	ret = usb_midi_init();
+	if (ret < 0) {
+		LOG_WRN("USB MIDI initialization failed: %d (continuing with UART MIDI only)",
+			ret);
 	}
 
 	/* Initialize waveform selector (SW2) */

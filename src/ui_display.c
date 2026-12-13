@@ -35,6 +35,7 @@
 #include <lvgl.h>
 #include "synth_engine.h"
 #include "midi_handler.h"
+#include "usb_midi.h"
 #include "ui_display.h"
 
 LOG_MODULE_DECLARE(midi_synth, CONFIG_LOG_DEFAULT_LEVEL);
@@ -164,8 +165,9 @@ struct ui_ctx {
 	lv_obj_t *scr_adsr;
 	lv_obj_t *scr_voice;
 
-	/* Shared MIDI activity LEDs (one per screen topbar) */
+	/* Shared MIDI activity LEDs and USB badges (one per screen topbar) */
 	lv_obj_t *midi_leds[3];
+	lv_obj_t *usb_lbls[3];
 
 	/* Screen 1 (Main) widgets */
 	lv_obj_t *wave_line_main;
@@ -221,6 +223,7 @@ struct ui_ctx {
 	uint8_t cached_last_velocity;
 	uint8_t cached_last_channel;
 	uint8_t midi_led_hold;
+	bool cached_usb_ready;
 	struct synth_adsr_cfg cached_adsr;
 	struct synth_unison_cfg cached_unison;
 	bool cache_valid;
@@ -336,7 +339,15 @@ static void build_topbar(lv_obj_t *scr, struct ui_ctx *ctx, enum ui_screen_id ac
 	lv_label_set_text(info_lbl, buf);
 	lv_obj_set_style_text_font(info_lbl, &lv_font_montserrat_14, 0);
 	lv_obj_set_style_text_color(info_lbl, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
-	lv_obj_set_pos(info_lbl, 168, 11);
+	lv_obj_set_pos(info_lbl, 156, 11);
+
+	/* USB MIDI host connection badge */
+	ctx->usb_lbls[active_scr] = lv_label_create(bar);
+	lv_label_set_text(ctx->usb_lbls[active_scr], "USB");
+	lv_obj_set_style_text_font(ctx->usb_lbls[active_scr], &lv_font_montserrat_14, 0);
+	lv_obj_set_style_text_color(ctx->usb_lbls[active_scr],
+				    lv_color_hex(UI_COLOR_LED_OFF), 0);
+	lv_obj_set_pos(ctx->usb_lbls[active_scr], 212, 11);
 
 	(void)create_tab_btn(bar, 248, 70, "MAIN", active_scr == UI_SCR_MAIN,
 			     nav_to_main_cb, ctx);
@@ -344,6 +355,21 @@ static void build_topbar(lv_obj_t *scr, struct ui_ctx *ctx, enum ui_screen_id ac
 			     nav_to_adsr_cb, ctx);
 	(void)create_tab_btn(bar, 396, 76, "VOICE", active_scr == UI_SCR_VOICE,
 			     nav_to_voice_cb, ctx);
+}
+
+static void set_usb_badges(struct ui_ctx *ctx, bool ready)
+{
+	uint32_t col = UI_COLOR_LED_OFF;
+
+	if (ready) {
+		col = UI_COLOR_CYAN;
+	}
+
+	for (int i = 0; i < 3; i++) {
+		if (ctx->usb_lbls[i] != NULL) {
+			lv_obj_set_style_text_color(ctx->usb_lbls[i], lv_color_hex(col), 0);
+		}
+	}
 }
 
 static void set_midi_leds(struct ui_ctx *ctx, bool lit)
@@ -1412,6 +1438,7 @@ static void ui_refresh_stats(struct ui_ctx *ctx)
 	struct synth_adsr_cfg adsr;
 	struct synth_unison_cfg unison;
 	uint8_t midi_ch;
+	bool usb_ready;
 	char buf[UI_TEXT_BUF_LEN];
 	char note_str[UI_NOTE_STR_LEN];
 	bool note_changed = false;
@@ -1420,6 +1447,12 @@ static void ui_refresh_stats(struct ui_ctx *ctx)
 	synth_get_adsr(&adsr);
 	synth_get_unison(&unison);
 	midi_ch = midi_handler_get_channel();
+	usb_ready = usb_midi_is_ready();
+
+	if (!ctx->cache_valid || ctx->cached_usb_ready != usb_ready) {
+		set_usb_badges(ctx, usb_ready);
+		ctx->cached_usb_ready = usb_ready;
+	}
 
 	if (!ctx->cache_valid || ctx->cached_midi_ch != midi_ch) {
 		update_midi_channel_ui(ctx, midi_ch);

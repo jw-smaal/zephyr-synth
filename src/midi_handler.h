@@ -13,6 +13,7 @@
 #define MIDI_HANDLER_H
 
 #include <stdint.h>
+#include <zephyr/audio/midi.h>
 
 /** @brief Receive MIDI messages on all channels (1 to 16) */
 #define MIDI_CHANNEL_OMNI 0U
@@ -47,5 +48,16 @@ void midi_handler_set_channel(uint8_t channel);
  * @return MIDI_CHANNEL_OMNI (0) or 1..16
  */
 uint8_t midi_handler_get_channel(void);
+
+/**
+ * @brief Dispatch an incoming Universal MIDI Packet from any transport.
+ *
+ * Stateless and thread-safe entry point shared by UART MIDI and USB MIDI 2.0.
+ * Applies the active channel filter and forwards Note On/Off events to the
+ * synthesizer engine queue.
+ *
+ * @param ump Universal MIDI Packet to process.
+ */
+void midi_handler_rx_ump(const struct midi_ump ump);
 
 #endif /* MIDI_HANDLER_H */

@@ -23,6 +23,7 @@ target_sources(app PRIVATE
     src/audio.c 
     src/synth_engine.c
     src/midi_handler.c
+    src/usb_midi.c
     src/adsr.c
     src/waveform_selector.c
     src/ui_display.c
